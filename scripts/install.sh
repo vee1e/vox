@@ -89,6 +89,11 @@ cat > "$PLIST_PATH" <<EOF
   <array>
     <string>$APP_DIR/Contents/MacOS/vox</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MallocSpaceEfficient</key>
+    <string>1</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

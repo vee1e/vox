@@ -30,7 +30,6 @@ FRAMEWORKS := \
 	-framework CoreText \
 	-framework Foundation \
 	-framework Metal \
-	-framework MetalKit \
 	-framework QuartzCore
 
 .PHONY: all icon deps models release clean

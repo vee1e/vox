@@ -58,15 +58,15 @@ Measured on an Apple M4 Pro Mac across 429 real head-to-head dictations (319 wit
 | Metric | Stock Hex | Hex + Patched ANE | `vox` |
 | --- | --- | --- | --- |
 | 3.6 s audio clip (`turn-complete-en.wav`) | ~96 ms (live median) | 28 ms (over local HTTP) | **8 ms** (1.0 ms decoder) |
-| 11.0 s audio clip (`jfk.wav`) | ~143 ms (live median) | 39 ms (over local HTTP) | **21 ms** (4.1 ms decoder) |
-| 35 s audio clip (`dots.wav`, GPU fallback) | N/A | N/A | **71 ms** |
+| 11.0 s audio clip (`jfk.wav`) | ~143 ms (live median) | 39 ms (over local HTTP) | **19.5 ms** (2.9 ms decoder) |
+| 35 s audio clip (chunked ANE) | N/A | N/A | **64 ms** (8.1 ms decoder) |
 | Mic start delay (AirPods default fallback) | ~90 ms | 0 ms (pinned built-in mic) | **0 ms** (pinned built-in mic) |
-| Memory usage (RSS, resident RAM) | ~450+ MB | 378 MB (2 processes) | **227 MB** (1 process) |
-| Source size | 2,055 files | Hex + C++ server | **1 file (2,202 lines)** |
+| Memory usage (footprint / RSS) | ~450+ MB | 378 MB (2 processes) | **8–17 MB footprint / ~75–104 MB RSS** (1 process) |
+| Source size | 2,055 files | Hex + C++ server | **1 file (1,799 lines)** |
 
 ## How it works under the hood
 
-`vox` is a single Objective-C++ file (`vox.mm`) that links Apple system frameworks and [`transcribe.cpp`](https://github.com/vee1e/transcribe.cpp/tree/vox-ane) directly, with no local web server, no Electron shell, and no third-party runtime dependencies. It runs quantized [Parakeet](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) (`parakeet-unified-en-0.6b-Q8_0.gguf`) on the Apple Neural Engine (the dedicated AI chip on Apple Silicon Macs) via CoreML, falling back to Metal (Apple's GPU framework) for clips longer than 11.1 seconds.
+`vox` is a single Objective-C++ file (`vox.mm`) that links Apple system frameworks and [`transcribe.cpp`](https://github.com/vee1e/transcribe.cpp/tree/vox-ane) directly, with no local web server, no Electron shell, and no third-party runtime dependencies. It runs quantized [Parakeet](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) (`parakeet-unified-en-0.6b-Q8_0.gguf`) on the Apple Neural Engine (the dedicated AI chip on Apple Silicon Macs) via CoreML (using chunked ANE windows past 11.1 s so Metal is never initialized), paired with a `10.8 MiB` clean read-only `mmap` packed decoder cache (`fp16` embedding LUT + `int8` NEON LSTM/joint).
 
 - **Active keepalive for the Neural Engine.** macOS puts the Neural Engine to sleep after 3 to 6 seconds of inactivity. Pressing `Fn` runs a 7 ms warmup on the short `T60` bucket (clips up to 4.4 s) and refreshes it every 1.8 seconds only while you keep speaking, switching to the `T144` bucket (up to 11.1 s) past 3.8 seconds. By the time you let go, the chip is already warm, and idle periods let it sleep normally.
 - **Background audio cleanup.** On key release, `AudioQueueStop` flushes the final audio samples in about 4 ms and hands them straight to the recognizer. `AudioQueueDispose` runs afterward on a background queue, serialized against the next key press so rapid back-to-back dictations do not collide.
