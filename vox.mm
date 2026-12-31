@@ -349,7 +349,7 @@ std::vector<std::string> load_recent_history(size_t max_items) {
 // In-process ANE Parakeet Engine + Keepalive Prewarmer
 // ============================================================================
 
-extern "C" __attribute__((weak)) bool transcribe_parakeet_prewarm_ane(struct transcribe_session * session, int long_bucket);
+extern "C" __attribute__((weak)) bool transcribe_parakeet_prewarm_ane(struct transcribe_session * session, int target_T);
 
 enum class InputTarget { NativeEditable, MaybeEditable, NotEditable };
 
@@ -450,8 +450,8 @@ struct VoxEngine {
                 return false;
             }
             transcribe_set_abort_callback(session, &VoxEngine::abort_cb, this);
-            prewarm_sync(false, true);
-            prewarm_sync(true, true);
+            prewarm_sync(32, true);
+            prewarm_sync(144, true);
             // Compile & cache VocabularyBias + warm decoder once at startup
             int dummy_ms = 0;
             StageTimings dummy_stg{};
@@ -513,13 +513,20 @@ struct VoxEngine {
         cv.notify_one();
     }
 
-    void prewarm_sync(bool long_bucket, bool force, bool double_wake = false) {
+    static int prewarm_target_T(long long held_ms) {
+        if (held_ms < 2000) return 32;
+        if (held_ms < 3800) return 60;
+        if (held_ms < 7200) return 100;
+        return 144;
+    }
+
+    void prewarm_sync(int target_T, bool force, bool double_wake = false) {
         if (!force && has_run && ms_since(last_run) < 900) return;
         auto t0 = Clock::now();
-        bool ok = transcribe_parakeet_prewarm_ane ? transcribe_parakeet_prewarm_ane(session, long_bucket ? 1 : 0) : false;
-        if (ok && double_wake) transcribe_parakeet_prewarm_ane(session, long_bucket ? 1 : 0);
+        bool ok = transcribe_parakeet_prewarm_ane ? transcribe_parakeet_prewarm_ane(session, target_T) : false;
+        if (ok && double_wake) transcribe_parakeet_prewarm_ane(session, target_T);
         if (!ok) {
-            std::vector<float> sil(long_bucket ? 80000 : 24000, 0.0f);
+            std::vector<float> sil(target_T > 60 ? 80000 : 24000, 0.0f);
             struct transcribe_run_params rp;
             transcribe_run_params_init(&rp);
             rp.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
@@ -528,7 +535,7 @@ struct VoxEngine {
         auto dt  = ms_since(t0);
         last_run = Clock::now();
         has_run  = true;
-        vlog("prewarm(%s,%s%s) %lldms", long_bucket ? "long" : "short", ok ? "ane" : "full",
+        vlog("prewarm(T%d,%s%s) %lldms", target_T, ok ? "ane" : "full",
              (ok && double_wake) ? "x2" : "", dt);
     }
 
@@ -569,7 +576,8 @@ struct VoxEngine {
             @autoreleasepool {
                 DictationJob job;
                 bool has_job = false, do_prewarm = false, do_live = false;
-                bool long_bkt = false, force_warm = false, double_wake = false;
+                int warm_T = 32;
+                bool force_warm = false, double_wake = false;
                 uint64_t live_sid = 0;
                 size_t live_prev = 0, live_delta = 0;
                 bool live_enabled = false;
@@ -588,7 +596,7 @@ struct VoxEngine {
                         auto since_last = has_run ? ms_since(last_run) : 999999LL;
                         if (held_ms > (live_enabled ? 60000 : 12000)) { recording_active = false; continue; }
                         if (held_ms < 320 && since_last >= 900) {
-                            do_prewarm = true; long_bkt = false; force_warm = true; double_wake = (since_last >= 2000);
+                            do_prewarm = true; warm_T = 32; force_warm = true; double_wake = (since_last >= 2000);
                         } else if (live_enabled && fetch_live_pcm) {
                             const bool is_long_clip = (last_live_samples > 177600 || held_ms > 11000);
                             const bool is_med_clip  = (!is_long_clip && (last_live_samples > 70400 || held_ms > 4300));
@@ -598,7 +606,7 @@ struct VoxEngine {
                             if (held_ms >= 240 && since_live >= period) {
                                 do_live = true; live_sid = recording_sid; live_prev = last_live_samples; live_delta = min_delta;
                             } else if (!is_long_clip && since_last >= 900) {
-                                do_prewarm = true; long_bkt = (held_ms >= 3800);
+                                do_prewarm = true; warm_T = prewarm_target_T(held_ms);
                             } else {
                                 long long u = (held_ms < 240) ? (240 - held_ms) : std::max(16LL, period - since_live);
                                 long long w = std::min(u, std::max(20LL, 920 - since_last));
@@ -607,7 +615,7 @@ struct VoxEngine {
                                 continue;
                             }
                         } else if (since_last >= 900) {
-                            do_prewarm = true; long_bkt = (held_ms >= 3800);
+                            do_prewarm = true; warm_T = prewarm_target_T(held_ms);
                             force_warm = (held_ms < 400); double_wake = (held_ms < 400 && since_last >= 2000);
                         } else {
                             cv.wait_for(lk, std::chrono::milliseconds(std::max(50LL, 920 - since_last)),
@@ -621,7 +629,7 @@ struct VoxEngine {
                     }
                 }
 
-                if (do_prewarm) { prewarm_sync(long_bkt, force_warm, double_wake); continue; }
+                if (do_prewarm) { prewarm_sync(warm_T, force_warm, double_wake); continue; }
                 if (do_live) {
                     size_t snap_voice = 0;
                     bool ok = fetch_live_pcm(live_sid, live_prev, live_delta, live_buf, snap_voice);
@@ -1821,7 +1829,7 @@ int main(int argc, const char ** argv) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(3000));
                 act = [[NSProcessInfo processInfo]
                     beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical) reason:@"Vox bench cold"];
-                engine.prewarm_sync(pcm.size() > 70400, true, true);
+                engine.prewarm_sync(std::max(32, static_cast<int>((pcm.size() + 1279) / 1280)), true, true);
             }
             int ms = 0; StageTimings stg{};
             auto t0 = Clock::now();
