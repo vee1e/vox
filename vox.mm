@@ -407,6 +407,10 @@ struct VoxEngine {
     Clock::time_point        last_run{};
     bool                     has_run = false;
     std::vector<float>       live_buf;  // reused across live polls to avoid MALLOC_LARGE churn
+    std::atomic<bool>        live_in_flight{false};
+    std::atomic<bool>        live_is_settled{false};
+    std::atomic<bool>        live_commit_pending{false};
+    std::atomic<bool>        live_hard_cancel{false};
 
     std::mutex cfg_mu;
     Config     cfg;
@@ -417,10 +421,18 @@ struct VoxEngine {
                        std::shared_ptr<TargetProbe>, Clock::time_point)> on_result;
     std::thread worker;
 
+    static bool abort_cb(void * ud) {
+        auto * self = static_cast<VoxEngine *>(ud);
+        if (!self->live_in_flight.load(std::memory_order_acquire)) return false;
+        if (self->live_hard_cancel.load(std::memory_order_acquire)) return true;
+        return self->live_commit_pending.load(std::memory_order_acquire) &&
+               !self->live_is_settled.load(std::memory_order_acquire);
+    }
+
     bool load(const Config & c) {
         @autoreleasepool {
             { std::lock_guard<std::mutex> lk(cfg_mu); cfg = c; }
-            if (!c.ane_dir.empty()) setenv("TRANSCRIBE_PARAKEET_ANE_DIR", c.ane_dir.c_str(), 1);
+            if (!c.ane_dir.empty()) setenv("TRANSCRIBE_PARAKEET_ANE_DIR", c.ane_dir.c_str(), 0);
             struct transcribe_model_load_params lp;
             transcribe_model_load_params_init(&lp);
             lp.backend = TRANSCRIBE_BACKEND_AUTO;
@@ -437,6 +449,7 @@ struct VoxEngine {
                 vlog("failed to init session (status=%d)", static_cast<int>(st));
                 return false;
             }
+            transcribe_set_abort_callback(session, &VoxEngine::abort_cb, this);
             prewarm_sync(false, true);
             prewarm_sync(true, true);
             // Compile & cache VocabularyBias + warm decoder once at startup
@@ -457,6 +470,7 @@ struct VoxEngine {
 
     void shutdown() {
         { std::lock_guard<std::mutex> lk(mu); stop = true; }
+        live_hard_cancel.store(true, std::memory_order_release);
         cv.notify_all();
         if (worker.joinable()) worker.join();
         if (session) { transcribe_session_free(session); session = nullptr; }
@@ -466,6 +480,9 @@ struct VoxEngine {
     void update_config(const Config & c) { std::lock_guard<std::mutex> lk(cfg_mu); cfg = c; }
 
     void notify_recording_started(uint64_t sid) {
+        live_commit_pending.store(false, std::memory_order_release);
+        live_hard_cancel.store(false, std::memory_order_release);
+        live_is_settled.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(mu);
             recording_active  = true;
@@ -480,9 +497,18 @@ struct VoxEngine {
         cv.notify_one();
     }
 
-    void notify_recording_cancelled() { std::lock_guard<std::mutex> lk(mu); recording_active = false; }
+    void notify_commit_pending() {
+        live_commit_pending.store(true, std::memory_order_release);
+    }
+
+    void notify_recording_cancelled() {
+        live_hard_cancel.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(mu);
+        recording_active = false;
+    }
 
     void enqueue(DictationJob job) {
+        live_commit_pending.store(true, std::memory_order_release);
         { std::lock_guard<std::mutex> lk(mu); recording_active = false; queue.push_back(std::move(job)); }
         cv.notify_one();
     }
@@ -502,12 +528,13 @@ struct VoxEngine {
         auto dt  = ms_since(t0);
         last_run = Clock::now();
         has_run  = true;
-        vlog("prewarm(%s,%s%s) %lldms", long_bucket ? "T144" : "T60", ok ? "ane" : "full",
+        vlog("prewarm(%s,%s%s) %lldms", long_bucket ? "long" : "short", ok ? "ane" : "full",
              (ok && double_wake) ? "x2" : "", dt);
     }
 
     std::string run_once(std::vector<float> pcm, const Config & c, int & infer_ms_out,
-                         StageTimings * stg_out = nullptr) {
+                         StageTimings * stg_out = nullptr, bool * aborted_out = nullptr) {
+        if (aborted_out) *aborted_out = false;
         if (pcm.size() < 8000) pcm.resize(8000, 0.0f);
         std::vector<const char *> vptrs;
         vptrs.reserve(c.vocabulary.size());
@@ -527,6 +554,10 @@ struct VoxEngine {
             if (transcribe_get_timings(session, &tm) == TRANSCRIBE_OK) {
                 *stg_out = {tm.mel_ms, tm.encode_ms, tm.decode_ms};
             }
+        }
+        if (st == TRANSCRIBE_ERR_ABORTED) {
+            if (aborted_out) *aborted_out = true;
+            return "";
         }
         if (st != TRANSCRIBE_OK) { vlog("transcribe_run failed (%d)", static_cast<int>(st)); return ""; }
         const char * txt = transcribe_full_text(session);
@@ -600,8 +631,21 @@ struct VoxEngine {
                     { std::lock_guard<std::mutex> lk(cfg_mu); c = cfg; }
                     size_t snap_n   = live_buf.size();
                     bool is_settled = (snap_voice > 0 && snap_n >= snap_voice + 1920);
-                    int live_ms     = 0;
-                    std::string raw   = run_once(live_buf, c, live_ms);
+                    if (live_hard_cancel.load(std::memory_order_acquire) ||
+                        (live_commit_pending.load(std::memory_order_acquire) && !is_settled)) {
+                        continue;
+                    }
+                    int live_ms      = 0;
+                    bool live_aborted = false;
+                    live_is_settled.store(is_settled, std::memory_order_release);
+                    live_in_flight.store(true, std::memory_order_release);
+                    std::string raw = run_once(live_buf, c, live_ms, nullptr, &live_aborted);
+                    live_in_flight.store(false, std::memory_order_release);
+                    if (live_aborted) {
+                        vlog("[#%llu] live aborted for commit/cancel (%dms)",
+                             static_cast<unsigned long long>(live_sid), live_ms);
+                        continue;
+                    }
                     std::string clean = postprocess_text(raw, c);
                     bool emit = false;
                     {
@@ -1651,6 +1695,8 @@ static CGEventRef event_tap_cb(CGEventTapProxy, CGEventType type, CGEventRef eve
         dispatch_async(dispatch_get_main_queue(), ^{ if (!self->_recording) [self hideHud]; });
         return;
     }
+
+    _engine.notify_commit_pending();
 
     dispatch_async(dispatch_get_main_queue(), ^{
         play_blip(false, self->_cfg.sounds, self->_cfg.sound_volume);
